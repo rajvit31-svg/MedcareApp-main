@@ -734,7 +734,7 @@ export default function Purchases() {
   return (
     <>
       <div className="head">
-        <h1>Purchases</h1>
+        <h1>Purchase invoices</h1>
         <div className="row">
           {canEdit && (
             <>
