@@ -84,11 +84,11 @@ public class SupplierPdfImportDraftService {
     }
 
     @Transactional
-    public Grn importDraft(String id, String username) {
+    public Grn importDraft(String id, String username, boolean addStock) {
         SupplierPdfImportDraft draft = findOwned(id, username);
         Grn imported = imports.importReviewedStored(
                 new SupplierPdfImportRequest(draft.getSupplierId(), toDto(draft.getInvoice())),
-                draft.getPdfContent(), draft.getFileName());
+                draft.getPdfContent(), draft.getFileName(), addStock);
         mongo.remove(draft);
         return imported;
     }
@@ -101,12 +101,16 @@ public class SupplierPdfImportDraftService {
     private SupplierPdfImportDraft.Invoice toModel(SupplierPdfInvoice invoice) {
         if (invoice == null) return null;
         List<Line> lines = invoice.lines() == null ? null : invoice.lines().stream()
-                .map(line -> new Line(null, null, null, line.qty(), null, line.itemName(), null, null,
+                .map(line -> new Line(null, null, null, line.qty(), line.freeQty(), line.itemName(), null,
+                        line.unitsPerPack() == null ? null : String.valueOf(line.unitsPerPack()),
                         line.batchNo(), line.expiryDate(), line.mrp(), line.hsnCode(), line.rate(),
-                        null, null, null, null, line.totalAmount(), null, null, null))
+                        null, null, line.gstPercent(), null, line.totalAmount(), null, null, null))
                 .toList();
+        SupplierPdfImportDraft.Footer footer = invoice.grandTotal() == null ? null
+                : new SupplierPdfImportDraft.Footer(null, null, null, null, invoice.grandTotal(),
+                        null, null, null, null, null, null);
         return new SupplierPdfImportDraft.Invoice(invoice.invoiceNo(), invoice.invoiceDate(), null,
-                null, null, null, null, null, null, null, lines, null, invoice.ocrWarnings(),
+                null, null, null, null, null, null, null, lines, footer, invoice.ocrWarnings(),
                 invoice.reviewConfirmed(), invoice.aiAssisted(), null, null, null, null);
     }
 
@@ -114,10 +118,12 @@ public class SupplierPdfImportDraftService {
         if (invoice == null) return null;
         List<SupplierPdfLine> lines = invoice.lines() == null ? null : invoice.lines().stream()
                 .map(line -> new SupplierPdfLine(line.supplierItemName(), line.qty(), line.batchNo(),
-                        line.expiryDate(), line.mrp(), line.saleRate(), line.hsnCode(), line.lineTotal()))
+                        line.expiryDate(), line.mrp(), line.saleRate(), line.hsnCode(), line.lineTotal(), line.freeQty(),
+                        LocalBillReader.unitsPerPack(line.pack()), line.gstPercent()))
                 .toList();
         return new SupplierPdfInvoice(invoice.invoiceNo(), invoice.invoiceDate(), lines,
-                invoice.ocrWarnings(), invoice.reviewConfirmed(), invoice.aiAssisted());
+                invoice.ocrWarnings(), invoice.reviewConfirmed(), invoice.aiAssisted(),
+                invoice.footer() == null ? null : invoice.footer().invoiceAmount());
     }
 
     private SupplierPdfImportDraft findOwned(String id, String username) {

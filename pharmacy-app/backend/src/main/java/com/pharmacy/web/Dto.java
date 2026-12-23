@@ -150,7 +150,13 @@ public final class Dto {
     }
     public record SupplierPdfLine(
             String itemName, Integer qty, String batchNo, LocalDate expiryDate, BigDecimal mrp,
-            BigDecimal rate, String hsnCode, BigDecimal totalAmount) {}
+            BigDecimal rate, String hsnCode, BigDecimal totalAmount,
+            Integer freeQty, Integer unitsPerPack, BigDecimal gstPercent) { // needed to put the bill into stock
+        public SupplierPdfLine(String itemName, Integer qty, String batchNo, LocalDate expiryDate, BigDecimal mrp,
+                               BigDecimal rate, String hsnCode, BigDecimal totalAmount) {
+            this(itemName, qty, batchNo, expiryDate, mrp, rate, hsnCode, totalAmount, null, null, null);
+        }
+    }
     public record SupplierPdfFooter(
             BigDecimal goodsValue, BigDecimal discountValue, BigDecimal gstValue, BigDecimal rounding,
             BigDecimal invoiceAmount, Integer totalQty, Integer totalFreeQty,
@@ -164,9 +170,20 @@ public final class Dto {
     }
     public record SupplierPdfInvoice(
             String invoiceNo, LocalDate invoiceDate, List<SupplierPdfLine> lines, List<String> ocrWarnings,
-            boolean reviewConfirmed, boolean aiAssisted) {}
+            boolean reviewConfirmed, boolean aiAssisted,
+            BigDecimal grandTotal) { // read from the bill for review; the user can correct it
+        public SupplierPdfInvoice(String invoiceNo, LocalDate invoiceDate, List<SupplierPdfLine> lines,
+                                  List<String> ocrWarnings, boolean reviewConfirmed, boolean aiAssisted) {
+            this(invoiceNo, invoiceDate, lines, ocrWarnings, reviewConfirmed, aiAssisted, null);
+        }
+    }
     public record SupplierPdfPreview(
-            String supplierId, String supplierName, SupplierPdfInvoice invoice, boolean duplicateInvoice) {}
+            String supplierId, String supplierName, SupplierPdfInvoice invoice, boolean duplicateInvoice,
+            String supplierWarning, String suggestedSupplierId) {
+        public SupplierPdfPreview(String supplierId, String supplierName, SupplierPdfInvoice invoice, boolean duplicateInvoice) {
+            this(supplierId, supplierName, invoice, duplicateInvoice, null, null);
+        }
+    }
     public record SupplierPdfImportRequest(@NotBlank String supplierId,
                                           @NotNull @Valid SupplierPdfInvoice invoice) {}
     public record SupplierPdfDraftSummary(String id, String supplierId, String supplierName,
@@ -185,6 +202,10 @@ public final class Dto {
                                          @NotNull LocalDate paymentDate,
                                          @NotBlank @Pattern(regexp = "CASH|UPI|BANK_TRANSFER|CHEQUE|OTHER") String mode,
                                          @Size(max = 100) String referenceNo, @Size(max = 500) String notes) {}
+    public record PurchaseCorrectionLine(String batchNo, LocalDate expiryDate, BigDecimal mrp, BigDecimal rate,
+                                         Integer qty, Integer freeQty, BigDecimal totalAmount) {}
+    public record PurchaseCorrection(@NotBlank String supplierId, @NotBlank @Size(max = 50) String invoiceNo,
+                                     @NotNull LocalDate invoiceDate, BigDecimal total, List<PurchaseCorrectionLine> lines) {}
     public record PurchaseVoidRequest(@NotBlank @Size(min = 3, max = 500) String reason) {}
     public record PurchaseDailyReport(LocalDate date, long invoices, long items, BigDecimal taxable,
                                       BigDecimal gst, BigDecimal net) {}
@@ -312,7 +333,10 @@ public final class Dto {
     // ---- responses ----
     public record LookupRow(String medicineId, String brandName, String genericName, String dosageForm, String schedule,
                             BigDecimal gstPercent, int unitsPerPack, int stock, BigDecimal mrp,
-                            LocalDate nearestExpiry, PatientGroup patientGroup) {}
+                            LocalDate nearestExpiry, PatientGroup patientGroup, List<NoExpiryBatch> noExpiry) {}
+    /** Stock whose expiry was not on the supplier bill: listed, but not sold until the expiry is entered. */
+    public record NoExpiryBatch(String batchId, String batchNo, int qty) {}
+    public record BatchExpiryRequest(@NotNull LocalDate expiryDate) {}
     public record BatchView(String id, String medicineId, String medicineName, String batchNo, LocalDate mfgDate,
                             LocalDate expiryDate, BigDecimal mrp, BigDecimal purchaseRate, int qtyAvailable,
                             int unitsPerPack, String status) {}

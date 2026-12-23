@@ -139,7 +139,7 @@ public class PurchaseService {
 
             Batch existing = batches.findByBranchIdAndMedicineIdAndBatchNo(
                     branchId, medicine.getId(), batchNo).orElse(null);
-            if (existing != null && !existing.getExpiryDate().equals(item.expiryDate()))
+            if (existing != null && existing.getExpiryDate() != null && !existing.getExpiryDate().equals(item.expiryDate()))
                 throw ApiException.bad("Batch " + batchNo + " already exists with a different expiry date");
 
             BigDecimal lineGross = item.rate().multiply(BigDecimal.valueOf(unitQuantities ? qty : packs))
@@ -209,6 +209,7 @@ public class PurchaseService {
         }
         String user = AuditService.currentUser();
         LocalDateTime now = LocalDateTime.now(InventoryService.IST);
+        VoidedBills.releaseNumber(grns, branchId, supplier.getId(), invoiceNo);
         Grn grn = grns.save(Grn.builder().branchId(branchId)
                 .supplierId(supplier.getId()).supplierName(supplier.getName())
                 .supplierGstin(supplierGstin).supplierDrugLicenceNo(supplier.getDrugLicenceNo())
@@ -342,7 +343,10 @@ public class PurchaseService {
         if (!isActive(purchase)) throw ApiException.conflict("This purchase is already voided.");
         String user = AuditService.currentUser();
         LocalDateTime now = LocalDateTime.now(InventoryService.IST);
-        for (Grn.Item item : purchase.getItems()) {
+        // an imported bill whose stock was never received has nothing to take back
+        List<Grn.Item> receivedItems = Boolean.FALSE.equals(purchase.getStockReceived()) || purchase.getItems() == null
+                ? List.of() : purchase.getItems();
+        for (Grn.Item item : receivedItems) {
             Batch batch = batches.findByBranchIdAndMedicineIdAndBatchNo(
                             BranchContext.requireBranchId(), item.getMedicineId(), item.getBatchNo())
                     .orElseThrow(() -> ApiException.conflict("Cannot void: batch " + item.getBatchNo() + " no longer exists."));
@@ -354,7 +358,7 @@ public class PurchaseService {
                 throw ApiException.conflict("Cannot void: stock from batch " + item.getBatchNo()
                         + " has already been sold or adjusted.");
         }
-        for (Grn.Item item : purchase.getItems()) {
+        for (Grn.Item item : receivedItems) {
             Batch batch = batches.findByBranchIdAndMedicineIdAndBatchNo(
                     BranchContext.requireBranchId(), item.getMedicineId(), item.getBatchNo()).orElseThrow();
             int receivedUnits = item.getQty() > 0 || item.getFreeQty() > 0

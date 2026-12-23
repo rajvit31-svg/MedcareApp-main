@@ -18,6 +18,11 @@ import com.pharmacy.web.Dto.SupplierPdfLine;
 import com.pharmacy.web.Dto.SupplierPdfPreview;
 import jakarta.annotation.PostConstruct;
 import org.bson.Document;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.io.IOException;
@@ -34,7 +39,13 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.imageio.ImageIO;
 import lombok.RequiredArgsConstructor;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.graphics.image.JPEGFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -45,8 +56,7 @@ import org.springframework.web.multipart.MultipartFile;
 @RequiredArgsConstructor
 public class SupplierPdfImportService {
     private static final long MAX_PDF_BYTES = 15L * 1024 * 1024;
-    private final AvenuesInvoiceOcrService ocr;
-    private final SupplierInvoiceAiExtractionService aiExtraction;
+    private final LocalBillReader billReader;
     private final SupplierRepository suppliers;
     private final MedicineRepository medicines;
     private final SupplierItemMapRepository itemMaps;
@@ -82,22 +92,15 @@ public class SupplierPdfImportService {
         }
     }
 
-    public SupplierPdfPreview preview(String supplierId, MultipartFile file, boolean useAi) {
+    public SupplierPdfPreview preview(String supplierId, MultipartFile file) {
         if (blank(supplierId))
-            throw ApiException.bad("Select a supplier from the supplier list before uploading the PDF.");
+            throw ApiException.bad("Select a supplier from the supplier list before uploading the invoice.");
         Supplier supplier = supplier(supplierId);
-        SupplierPdfInvoice invoice;
-        if (useAi) {
-            if (!aiExtraction.isEnabled())
-                throw ApiException.bad("AI invoice reading is switched off on the server (pharmacy.ai.invoice.enabled).");
-            // AI reads the invoice, including invoice number and date, for any supplier layout.
-            invoice = aiExtraction.extract(file);
-        } else {
-            SupplierPdfInvoice extracted = ocr.extract(file);
-            invoice = new SupplierPdfInvoice(null, null, extracted.lines(),
-                    extracted.ocrWarnings(), false, extracted.aiAssisted());
-        }
-        return new SupplierPdfPreview(supplier.getId(), supplier.getName(), invoice, false);
+        SupplierPdfInvoice invoice = withCatalogue(billReader.extract(file), medicines.findAll());
+        SupplierCheck.Printed printed = billReader.printedSupplier(file);
+        SupplierCheck.Mismatch mismatch = printed == null ? null : SupplierCheck.check(printed, supplier, suppliers.findAll());
+        return new SupplierPdfPreview(supplier.getId(), supplier.getName(), invoice, false,
+                mismatch == null ? null : mismatch.warning(), mismatch == null ? null : mismatch.suggestedSupplierId());
     }
 
     public SupplierPdfPreview reviewDraft(String supplierId, SupplierPdfInvoice invoice) {
@@ -113,17 +116,28 @@ public class SupplierPdfImportService {
 
     @Transactional
     public Grn importReviewed(SupplierPdfImportRequest request, MultipartFile originalPdf) {
+        return importReviewed(request, originalPdf, false);
+    }
+
+    /** Saves the bill; with addStock its medicines are available in the catalogue and POS straight away. */
+    @Transactional
+    public Grn importReviewed(SupplierPdfImportRequest request, MultipartFile originalPdf, boolean addStock) {
         if (request == null || blank(request.supplierId()))
             throw ApiException.bad("Select a supplier from the supplier list before importing the PDF.");
         SupplierPdfInvoice invoice = request.invoice();
         if (invoice == null)
             throw ApiException.bad("Invoice details could not be read. Upload the PDF again.");
         byte[] pdfContent = originalPdfContent(originalPdf);
-        return importReviewedStored(request, pdfContent, originalPdfName(originalPdf, invoice.invoiceNo()));
+        return importReviewedStored(request, pdfContent, originalPdfName(originalPdf, invoice.invoiceNo()), addStock);
     }
 
     @Transactional
     public Grn importReviewedStored(SupplierPdfImportRequest request, byte[] pdfContent, String pdfFileName) {
+        return importReviewedStored(request, pdfContent, pdfFileName, false);
+    }
+
+    @Transactional
+    public Grn importReviewedStored(SupplierPdfImportRequest request, byte[] pdfContent, String pdfFileName, boolean addStock) {
         if (request == null || blank(request.supplierId()))
             throw ApiException.bad("Select a supplier from the supplier list before importing the PDF.");
         SupplierPdfInvoice invoice = request.invoice();
@@ -135,7 +149,12 @@ public class SupplierPdfImportService {
         if (detectedInvoiceNo != null && isDuplicate(supplier, supplier.getGstin(), detectedInvoiceNo))
             throw ApiException.conflict("This supplier invoice number has already been imported.");
         List<Medicine> catalog = medicines.findAll();
-        return saveInvoiceWithoutStock(supplier, invoice, catalog, pdfContent, pdfFileName);
+        if (!addStock) return saveInvoiceWithoutStock(supplier, invoice, catalog, pdfContent, pdfFileName);
+        // everything is checked before the first write, because a local MongoDB has no transactions
+        List<String> problems = stockProblems(invoice, catalog);
+        if (!problems.isEmpty())
+            throw ApiException.bad("Stock was not added and the bill was not saved. " + String.join(" ", problems));
+        return receiveStock(saveInvoiceWithoutStock(supplier, invoice, catalog, pdfContent, pdfFileName).getId());
     }
 
     @Transactional
@@ -159,8 +178,8 @@ public class SupplierPdfImportService {
             Grn.Item item = sourceItems.get(index);
             String brandName = trim(item.getSupplierItemName());
             if (brandName == null) brandName = trim(item.getMedicineName());
-            if (brandName == null || blank(item.getBatchNo()) || item.getExpiryDate() == null
-                    || item.getExpiryDate().isBefore(today.plusDays(1)) || item.getRate() == null
+            if (brandName == null || blank(item.getBatchNo())
+                    || (item.getExpiryDate() != null && !item.getExpiryDate().isAfter(today)) || item.getRate() == null
                     || item.getMrp() == null
                     || (item.getQty() < 1 && item.getPacks() < 1
                     && item.getFreeQty() < 1 && item.getFreePacks() < 1)
@@ -178,7 +197,7 @@ public class SupplierPdfImportService {
                         .manufacturer(null).dosageForm(dosageForm(brandName))
                         .unitsPerPack(unitsPerPack(item.getPack())).hsnCode(item.getHsnCode())
                         .gstPercent(item.getGstPercent() == null ? BigDecimal.ZERO : item.getGstPercent())
-                        .schedule("H").storage("ROOM").reorderLevel(0).active(true).build());
+                        .schedule("OTC").storage("ROOM").reorderLevel(0).active(true).build());
                 catalog.add(medicine);
             }
 
@@ -187,24 +206,24 @@ public class SupplierPdfImportService {
             int freePacks = item.getFreePacks() > 0 ? item.getFreePacks() : item.getFreeQty();
             int stockUnits = Math.multiplyExact(Math.addExact(packs, freePacks), packUnits);
             String batchNo = item.getBatchNo().trim().toUpperCase(Locale.ROOT);
-            BigDecimal effectiveCost = item.getLineTotal() == null
-                    ? item.getRate() : item.getLineTotal().divide(BigDecimal.valueOf(packs + freePacks),
-                            6, RoundingMode.HALF_UP);
-            var batchQuery = org.springframework.data.mongodb.core.query.Query.query(
-                    org.springframework.data.mongodb.core.query.Criteria.where("branchId").is(branchId)
-                            .and("medicineId").is(medicine.getId()).and("batchNo").is(batchNo));
-            Batch batch = mongo.findOne(batchQuery, Batch.class);
-            if (batch != null && !item.getExpiryDate().equals(batch.getExpiryDate()))
+            // per loose unit, like manual stock entry; reports multiply it by loose stock
+            BigDecimal effectiveCost = item.getRate().divide(BigDecimal.valueOf(packUnits), 4, RoundingMode.HALF_UP);
+            BigDecimal gstPercent = item.getGstPercent() == null ? medicine.getGstPercent() : item.getGstPercent();
+            Batch batch = mongo.findOne(batchQuery(branchId, medicine.getId(), batchNo), Batch.class);
+            // an expiry that is not printed on the bill stays empty until it is added in the saved bill; such stock cannot be sold
+            java.time.LocalDate expiry = item.getExpiryDate() == null && batch != null ? batch.getExpiryDate() : item.getExpiryDate();
+            if (batch != null && batch.getExpiryDate() != null && !batch.getExpiryDate().equals(expiry))
                 throw ApiException.bad("Batch " + batchNo + " already exists with a different expiry date.");
             if (batch == null) {
                 batch = Batch.builder().branchId(branchId).medicineId(medicine.getId()).batchNo(batchNo)
-                        .expiryDate(item.getExpiryDate()).purchaseRate(effectiveCost).effectiveUnitCost(effectiveCost)
+                        .expiryDate(expiry).purchaseRate(effectiveCost).effectiveUnitCost(effectiveCost)
                         .mrp(item.getMrp()).oldMrp(item.getOldMrp()).saleRate(item.getRate())
-                        .gstPercent(item.getGstPercent()).qtyAvailable(stockUnits)
+                        .gstPercent(gstPercent).qtyAvailable(stockUnits)
                         .supplierId(purchase.getSupplierId()).status("ACTIVE").build();
                 batch = mongo.save(batch);
             } else {
                 batch.setQtyAvailable(Math.addExact(batch.getQtyAvailable(), stockUnits));
+                batch.setExpiryDate(expiry);
                 batch.setMrp(item.getMrp());
                 batch.setPurchaseRate(effectiveCost);
                 batch.setEffectiveUnitCost(effectiveCost);
@@ -215,10 +234,10 @@ public class SupplierPdfImportService {
                     .refType("GRN").refId(purchase.getId()).reason(purchase.getSupplierInvoiceNo())
                     .at(now).by(AuditService.currentUser()).build());
             Grn.Item received = Grn.Item.builder().medicineId(medicine.getId()).medicineName(medicine.getBrandName())
-                    .batchNo(batchNo).mfgDate(item.getMfgDate()).expiryDate(item.getExpiryDate())
+                    .batchNo(batchNo).mfgDate(item.getMfgDate()).expiryDate(expiry)
                     .packs(packs).freePacks(freePacks).qty(Math.multiplyExact(packs, packUnits))
                     .freeQty(Math.multiplyExact(freePacks, packUnits)).rate(item.getRate()).mrp(item.getMrp())
-                    .purchaseRate(effectiveCost).effectiveUnitCost(effectiveCost).gstPercent(item.getGstPercent())
+                    .purchaseRate(effectiveCost).effectiveUnitCost(effectiveCost).gstPercent(gstPercent)
                     .discountPercent(item.getDiscountPercent()).lineTaxableAmount(item.getLineTaxableAmount())
                     .lineTaxAmount(item.getLineTaxAmount()).lineTotal(item.getLineTotal()).oldMrp(item.getOldMrp())
                     .saleRate(item.getRate()).schemePercent(item.getSchemePercent()).rackCode(item.getRackCode())
@@ -241,6 +260,81 @@ public class SupplierPdfImportService {
                     + ". The original lines remain listed for review.");
         }
         return grns.save(purchase);
+    }
+
+    /** Known medicines: the catalogue decides the pack size, and fills in a GST rate the bill did not show. */
+    static SupplierPdfInvoice withCatalogue(SupplierPdfInvoice invoice, List<Medicine> catalog) {
+        if (invoice == null || invoice.lines() == null || catalog.isEmpty()) return invoice;
+        List<String> warnings = new ArrayList<>(invoice.ocrWarnings() == null ? List.of() : invoice.ocrWarnings());
+        List<SupplierPdfLine> lines = new ArrayList<>();
+        int row = 0;
+        for (SupplierPdfLine line : invoice.lines()) {
+            row++;
+            Medicine known = known(line.itemName(), catalog);
+            if (known == null) { lines.add(line); continue; }
+            if (line.unitsPerPack() != null && line.unitsPerPack() != known.getUnitsPerPack())
+                warnings.add(0, "Row " + row + " (" + line.itemName() + "): the bill shows a pack of " + line.unitsPerPack()
+                        + ", but the medicine catalogue has " + known.getUnitsPerPack() + " units per pack. The catalogue value is filled in. "
+                        + "If the bill is right, correct the medicine first.");
+            lines.add(new SupplierPdfLine(line.itemName(), line.qty(), line.batchNo(), line.expiryDate(), line.mrp(), line.rate(),
+                    line.hsnCode() == null ? known.getHsnCode() : line.hsnCode(), line.totalAmount(), line.freeQty(),
+                    known.getUnitsPerPack(), line.gstPercent() == null ? known.getGstPercent() : line.gstPercent()));
+        }
+        return new SupplierPdfInvoice(invoice.invoiceNo(), invoice.invoiceDate(), List.copyOf(lines), List.copyOf(warnings),
+                invoice.reviewConfirmed(), invoice.aiAssisted(), invoice.grandTotal());
+    }
+
+    private static Medicine known(String itemName, List<Medicine> catalog) {
+        String name = normalizeName(itemName);
+        return name.isBlank() ? null : catalog.stream().filter(Medicine::isActive)
+                .filter(medicine -> name.equals(normalizeName(medicine.getBrandName()))).findFirst().orElse(null);
+    }
+
+    /** Everything that would put wrong stock into the catalogue, in words the user can act on. */
+    private List<String> stockProblems(SupplierPdfInvoice invoice, List<Medicine> catalog) {
+        List<String> problems = new ArrayList<>();
+        LocalDate today = LocalDate.now(InventoryService.IST);
+        Map<String, LocalDate> expiries = new java.util.HashMap<>();
+        Map<String, Integer> newPacks = new java.util.HashMap<>();
+        int row = 0;
+        if (invoice.lines() == null || invoice.lines().isEmpty()) problems.add("The bill has no medicine lines.");
+        else for (SupplierPdfLine line : invoice.lines()) {
+            row++;
+            List<String> missing = new ArrayList<>();
+            if (line == null) { problems.add("Row " + row + " is empty."); continue; }
+            if (blank(line.itemName())) missing.add("item name");
+            if (blank(line.batchNo())) missing.add("batch");
+            if (line.mrp() == null || line.mrp().signum() <= 0) missing.add("MRP");
+            if (line.rate() == null || line.rate().signum() < 0) missing.add("S.Rate");
+            if (line.unitsPerPack() == null || line.unitsPerPack() < 1 || line.unitsPerPack() > 1000) missing.add("units per pack");
+            if (line.gstPercent() == null || LocalBillReader.gstRate(line.gstPercent().toPlainString()) == null) missing.add("GST %");
+            int qty = line.qty() == null ? 0 : line.qty(), free = line.freeQty() == null ? 0 : line.freeQty();
+            if (qty < 0 || free < 0 || qty + free < 1 || qty > 100_000 || free > 100_000) missing.add("Qty");
+            String label = "Row " + row + " (" + (blank(line.itemName()) ? "no name" : line.itemName().trim()) + ")";
+            if (!missing.isEmpty()) { problems.add(label + ": check " + String.join(", ", missing) + "."); continue; }
+            if (line.expiryDate() != null && !line.expiryDate().isAfter(today)) problems.add(label + ": the batch is already expired.");
+            Medicine known = known(line.itemName(), catalog);
+            String name = normalizeName(line.itemName());
+            int packUnits = known == null ? newPacks.computeIfAbsent(name, key -> line.unitsPerPack()) : known.getUnitsPerPack();
+            if (packUnits != line.unitsPerPack())
+                problems.add(label + ": units per pack is " + line.unitsPerPack() + ", but "
+                        + (known == null ? "another row of this bill has " : "the medicine catalogue has ") + packUnits + ".");
+            String batchNo = line.batchNo().trim().toUpperCase(Locale.ROOT);
+            LocalDate other = expiries.putIfAbsent(name + "|" + batchNo, line.expiryDate());
+            if (other == null && known != null) {
+                Batch stored = mongo.findOne(batchQuery(BranchContext.requireBranchId(), known.getId(), batchNo), Batch.class);
+                if (stored != null) other = stored.getExpiryDate();
+            }
+            if (other != null && line.expiryDate() != null && !other.equals(line.expiryDate()))
+                problems.add(label + ": batch " + batchNo + " already exists with expiry " + other + ".");
+        }
+        return problems;
+    }
+
+    private static org.springframework.data.mongodb.core.query.Query batchQuery(String branchId, String medicineId, String batchNo) {
+        return org.springframework.data.mongodb.core.query.Query.query(
+                org.springframework.data.mongodb.core.query.Criteria.where("branchId").is(branchId)
+                        .and("medicineId").is(medicineId).and("batchNo").is(batchNo));
     }
 
     private static int unitsPerPack(String pack) {
@@ -277,17 +371,23 @@ public class SupplierPdfImportService {
                     .batchNo(line.batchNo()).expiryDate(line.expiryDate())
                     .qty(line.qty() == null ? 0 : line.qty()).rate(line.rate()).mrp(line.mrp())
                     .purchaseRate(line.rate()).lineTotal(line.totalAmount()).saleRate(line.rate())
-                    .supplierItemName(line.itemName()).hsnCode(line.hsnCode()).build();
+                    .supplierItemName(line.itemName()).hsnCode(line.hsnCode())
+                    .freeQty(line.freeQty() == null ? 0 : line.freeQty()).gstPercent(line.gstPercent())
+                    .pack(line.unitsPerPack() == null ? null : String.valueOf(line.unitsPerPack())).build();
         }).toList();
         BigDecimal lineAmounts = sumAmounts(lines);
+        BigDecimal grandTotal = invoice.grandTotal();
+        if (grandTotal != null && grandTotal.signum() <= 0)
+            throw ApiException.bad("Grand Total must be more than 0.");
         LocalDate today = LocalDate.now(InventoryService.IST);
         String branchId = BranchContext.requireBranchId();
+        VoidedBills.releaseNumber(grns, branchId, supplier.getId(), invoiceNo);
         Grn pending = grns.save(Grn.builder().branchId(branchId).supplierId(supplier.getId())
                 .supplierName(supplier.getName()).supplierGstin(supplier.getGstin())
                 .supplierDrugLicenceNo(supplier.getDrugLicenceNo()).supplierEmail(supplier.getEmail())
                 .supplierPhone(supplier.getPhone()).supplierInvoiceNo(invoiceNo)
                 .invoiceDate(invoice.invoiceDate()).receivedDate(today).items(items)
-                .subtotal(lineAmounts).total(lineAmounts)
+                .subtotal(lineAmounts).total(grandTotal == null ? lineAmounts : grandTotal)
                 .amountPaid(BigDecimal.ZERO).paymentStatus("UNPAID").source("PDF_IMPORT")
                 .status("ACTIVE").stockReceived(false).createdAt(LocalDateTime.now(InventoryService.IST))
                 .stockReceiveWarning("Stock was not received. Review the extracted line fields before using the explicit stock-receive workflow.")
@@ -309,18 +409,41 @@ public class SupplierPdfImportService {
         if (file == null || file.isEmpty())
             throw ApiException.bad("Attach the original supplier invoice PDF before importing.");
         if (file.getSize() > MAX_PDF_BYTES)
-            throw ApiException.bad("PDF must be 15 MB or smaller.");
+            throw ApiException.bad("File must be 15 MB or smaller.");
         String name = file.getOriginalFilename();
-        if (name == null || !name.toLowerCase(Locale.ROOT).endsWith(".pdf"))
-            throw ApiException.bad("Only PDF invoices can be attached to a purchase.");
+        if (!LocalBillReader.isPdf(name) && !LocalBillReader.isImage(name))
+            throw ApiException.bad(LocalBillReader.FILE_TYPES);
         try {
+            if (LocalBillReader.isImage(name)) return photoAsPdf(file.getBytes(), name);
             byte[] content = file.getBytes();
             if (content.length < 5 || content[0] != '%' || content[1] != 'P'
                     || content[2] != 'D' || content[3] != 'F' || content[4] != '-')
                 throw ApiException.bad("The attached invoice is not a valid PDF file.");
             return content;
         } catch (IOException exception) {
-            throw ApiException.bad("Could not read the original invoice PDF.");
+            throw ApiException.bad("Could not read the original invoice file.");
+        }
+    }
+
+    /** A photographed invoice is kept as a one-page PDF, so drafts, purchases and downloads all work the same way. */
+    private static byte[] photoAsPdf(byte[] photo, String name) throws IOException {
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(photo));
+        if (image == null)
+            throw ApiException.bad("This image could not be read. " + LocalBillReader.FILE_TYPES);
+        try (PDDocument document = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            BufferedImage rgb = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_RGB);
+            Graphics2D graphics = rgb.createGraphics();
+            graphics.drawImage(image, 0, 0, Color.WHITE, null);
+            graphics.dispose();
+            float fit = Math.min(1f, 842f / Math.max(image.getWidth(), image.getHeight()));
+            PDPage page = new PDPage(new PDRectangle(image.getWidth() * fit, image.getHeight() * fit));
+            document.addPage(page);
+            try (PDPageContentStream content = new PDPageContentStream(document, page)) {
+                content.drawImage(JPEGFactory.createFromImage(document, rgb, 0.9f), 0, 0,
+                        page.getMediaBox().getWidth(), page.getMediaBox().getHeight());
+            }
+            document.save(out);
+            return out.toByteArray();
         }
     }
 
@@ -328,7 +451,7 @@ public class SupplierPdfImportService {
         if (content == null || content.length < 5)
             throw ApiException.bad("Attach the original supplier invoice PDF before importing.");
         if (content.length > MAX_PDF_BYTES)
-            throw ApiException.bad("PDF must be 15 MB or smaller.");
+            throw ApiException.bad("File must be 15 MB or smaller.");
         if (fileName == null || !fileName.toLowerCase(Locale.ROOT).endsWith(".pdf"))
             throw ApiException.bad("Only PDF invoices can be attached to a purchase.");
         if (content[0] != '%' || content[1] != 'P' || content[2] != 'D'
@@ -341,6 +464,7 @@ public class SupplierPdfImportService {
         String baseName = name == null ? "" : name.replace('\\', '/');
         baseName = baseName.substring(baseName.lastIndexOf('/') + 1)
                 .replaceAll("[^A-Za-z0-9._ -]", "_").replaceAll("\\s+", "_");
+        if (LocalBillReader.isImage(baseName)) baseName = baseName.substring(0, baseName.lastIndexOf('.')) + ".pdf";
         String fallback = blank(invoiceNo) ? "supplier-invoice" : invoiceNo;
         return baseName.isBlank() ? "invoice-" + fallback.replaceAll("[^A-Za-z0-9._-]", "_") + ".pdf"
                 : baseName;
@@ -366,6 +490,15 @@ public class SupplierPdfImportService {
     }
 
     private boolean isDuplicate(Supplier supplier, String supplierGstin, String invoiceNo) {
+        if (!exists(supplier, supplierGstin, invoiceNo)) return false;
+        // a voided bill may be imported again, as in manual stock entry
+        return grns.findAll().stream().filter(grn -> !"VOIDED".equals(grn.getStatus()))
+                .filter(grn -> grn.getSupplierInvoiceNo() != null && grn.getSupplierInvoiceNo().trim().equalsIgnoreCase(invoiceNo))
+                .anyMatch(grn -> supplier != null && supplier.getId().equals(grn.getSupplierId())
+                        || !blank(supplierGstin) && normalizeCode(supplierGstin).equals(normalizeCode(grn.getSupplierGstin())));
+    }
+
+    private boolean exists(Supplier supplier, String supplierGstin, String invoiceNo) {
         return (supplier != null
                 && grns.existsBySupplierIdAndSupplierInvoiceNoIgnoreCase(supplier.getId(), invoiceNo))
                 || (!blank(supplierGstin)

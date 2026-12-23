@@ -125,6 +125,8 @@ public final class Controllers {
         @GetMapping("/low-stock") public List<LowStockRow> low() { return svc.lowStock(); }
         @PostMapping("/adjustments") @PreAuthorize("hasAnyRole('ADMIN','MANAGER','PHARMACIST','STOREKEEPER')")
         public void adjust(@Valid @RequestBody AdjustRequest r) { svc.adjust(r); }
+        @PatchMapping("/batches/{id}/expiry") @PreAuthorize("hasAnyRole('ADMIN','MANAGER','PHARMACIST','CASHIER','STOREKEEPER')")
+        public void expiry(@PathVariable String id, @Valid @RequestBody BatchExpiryRequest r) { svc.addMissingExpiry(id, r.expiryDate()); }
         @PatchMapping("/batches/{id}/status") @PreAuthorize("hasAnyRole('ADMIN','MANAGER','PHARMACIST')")
         public void status(@PathVariable String id, @Valid @RequestBody StatusRequest r) { svc.setStatus(id, r.status()); }
     }
@@ -166,6 +168,7 @@ public final class Controllers {
     public static class PurchaseController {
         private final PurchaseService svc; private final PurchaseImportService imports;
         private final SupplierPdfImportService pdfImports;
+        private final PurchaseCorrectionService corrections;
         private final SupplierPdfImportDraftService pdfDrafts;
         private final SupplierInvoiceDocumentService invoiceDocuments;
         private final ObjectMapper objectMapper;
@@ -212,9 +215,8 @@ public final class Controllers {
         @PostMapping(value = "/import/pdf/preview", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
         @PreAuthorize("hasAnyRole('ADMIN','MANAGER','STOREKEEPER')")
         public SupplierPdfPreview previewSupplierPdf(@RequestParam String supplierId,
-                                                     @RequestParam(defaultValue = "false") boolean useAi,
                                                      @RequestParam("file") MultipartFile file) {
-            return pdfImports.preview(supplierId, file, useAi);
+            return pdfImports.preview(supplierId, file);
         }
         @GetMapping("/import/pdf/drafts")
         @PreAuthorize("hasAnyRole('ADMIN','MANAGER','STOREKEEPER')")
@@ -264,16 +266,18 @@ public final class Controllers {
         @PostMapping("/import/pdf/drafts/{id}/import")
         @ResponseStatus(HttpStatus.CREATED)
         @PreAuthorize("hasAnyRole('ADMIN','MANAGER','STOREKEEPER')")
-        public Grn importSupplierPdfDraft(@PathVariable String id, Authentication authentication) {
-            return pdfDrafts.importDraft(id, authentication.getName());
+        public Grn importSupplierPdfDraft(@PathVariable String id, @RequestParam(defaultValue = "false") boolean addStock,
+                                          Authentication authentication) {
+            return pdfDrafts.importDraft(id, authentication.getName(), addStock);
         }
         @PostMapping(value = "/import/pdf", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
         @ResponseStatus(HttpStatus.CREATED)
         @PreAuthorize("hasAnyRole('ADMIN','MANAGER','STOREKEEPER')")
         public Grn importSupplierPdf(@RequestParam String supplierId,
                                      @RequestPart("invoice") @Valid SupplierPdfInvoice invoice,
-                                     @RequestPart("file") MultipartFile file) {
-            return pdfImports.importReviewed(new SupplierPdfImportRequest(supplierId, invoice), file);
+                                     @RequestPart("file") MultipartFile file,
+                                     @RequestParam(defaultValue = "false") boolean addStock) {
+            return pdfImports.importReviewed(new SupplierPdfImportRequest(supplierId, invoice), file, addStock);
         }
         @GetMapping @PreAuthorize("hasAnyRole('ADMIN','MANAGER','STOREKEEPER','AUDITOR')")
         public PurchasePage list(@RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
@@ -312,6 +316,10 @@ public final class Controllers {
         @DeleteMapping("/{id}/payments/{paymentId}") @PreAuthorize("hasRole('ADMIN')")
         public void deletePayment(@PathVariable String id, @PathVariable String paymentId) {
             svc.deletePayment(id, paymentId);
+        }
+        @PutMapping("/{id}") @PreAuthorize("hasAnyRole('ADMIN','MANAGER')")
+        public Grn correctPurchase(@PathVariable String id, @Valid @RequestBody PurchaseCorrection request) {
+            return corrections.correct(id, request);
         }
         @PostMapping("/{id}/void") @PreAuthorize("hasRole('ADMIN')")
         public Grn voidPurchase(@PathVariable String id, @Valid @RequestBody PurchaseVoidRequest request) {
